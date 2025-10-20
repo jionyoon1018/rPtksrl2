@@ -1,0 +1,322 @@
+import React, { useState, useEffect } from 'react';
+import { initializeApp } from 'firebase/app';
+import { getAuth, signInAnonymously, signInWithCustomToken, onAuthStateChanged } from 'firebase/auth';
+import { getFirestore } from 'firebase/firestore';
+
+// 환경 변수 설정 (Canvas 환경에서 제공됨)
+const appId = typeof __app_id !== 'undefined' ? __app_id : 'default-app-id';
+const firebaseConfig = typeof __firebase_config !== 'undefined' ? JSON.parse(__firebase_config) : {};
+const initialAuthToken = typeof __initial_auth_token !== 'undefined' ? __initial_auth_token : null;
+const apiKey = ""; // API Key는 Canvas 환경에서 자동으로 제공됩니다.
+
+// API URL 및 모델 설정
+const API_MODEL = "gemini-2.5-flash-preview-09-2025";
+const API_URL = `https://generativelanguage.googleapis.com/v1beta/models/${API_MODEL}:generateContent?key=${apiKey}`;
+
+// JSON 응답 스키마 정의
+const responseSchema = {
+    type: "OBJECT",
+    properties: {
+        analysis: { "type": "STRING", "description": "물품 분석 및 상태에 대한 상세 설명" },
+        estimatedPriceKRW: { "type": "STRING", "description": "예상 가격 (예: ₩ 50,000 - 70,000)" },
+        barterSuggestions: {
+            "type": "ARRAY",
+            "items": {
+                "type": "OBJECT",
+                "properties": {
+                    itemName: { "type": "STRING", "description": "교환 추천 물품 이름" },
+                    reason: { "type": "STRING", "description": "교환 추천 이유" }
+                }
+            }
+        }
+    },
+    required: ["analysis", "estimatedPriceKRW", "barterSuggestions"]
+};
+
+// 지수 백오프를 사용한 fetch 함수
+const fetchWithBackoff = async (url, options, retries = 5, delay = 1000) => {
+    try {
+        const response = await fetch(url, options);
+        if (!response.ok) {
+            throw new Error(`HTTP error! status: ${response.status}`);
+        }
+        return response;
+    } catch (error) {
+        if (retries > 0) {
+            console.warn(`Retrying in ${delay}ms... (${retries} retries left)`);
+            await new Promise(resolve => setTimeout(resolve, delay));
+            return fetchWithBackoff(url, options, retries - 1, delay * 2);
+        }
+        throw error;
+    }
+};
+
+
+// 메인 애플리케이션 컴포넌트
+const App = () => {
+    // Firebase 상태
+    const [db, setDb] = useState(null);
+    const [auth, setAuth] = useState(null);
+    const [userId, setUserId] = useState(null);
+    const [isAuthReady, setIsAuthReady] = useState(false);
+    
+    // 애플리케이션 상태
+    const [imageFile, setImageFile] = useState(null);
+    const [base64Image, setBase64Image] = useState('');
+    const [loading, setLoading] = useState(false);
+    const [result, setResult] = useState(null);
+    const [error, setError] = useState('');
+
+    // 1. Firebase 초기화 및 인증
+    useEffect(() => {
+        try {
+            const app = initializeApp(firebaseConfig);
+            const firestoreDb = getFirestore(app);
+            const firebaseAuth = getAuth(app);
+            
+            setDb(firestoreDb);
+            setAuth(firebaseAuth);
+
+            // 사용자 인증 리스너 설정
+            const unsubscribe = onAuthStateChanged(firebaseAuth, async (user) => {
+                if (user) {
+                    setUserId(user.uid);
+                } else {
+                    // __initial_auth_token이 있으면 그것으로 로그인 시도
+                    if (initialAuthToken) {
+                        try {
+                            const userCredential = await signInWithCustomToken(firebaseAuth, initialAuthToken);
+                            setUserId(userCredential.user.uid);
+                        } catch (e) {
+                            console.error("Custom token login failed:", e);
+                            const anonymousUser = await signInAnonymously(firebaseAuth);
+                            setUserId(anonymousUser.user.uid);
+                        }
+                    } else {
+                        // 토큰이 없으면 익명 로그인
+                        const anonymousUser = await signInAnonymously(firebaseAuth);
+                        setUserId(anonymousUser.user.uid);
+                    }
+                }
+                setIsAuthReady(true);
+            });
+
+            return () => unsubscribe();
+        } catch (e) {
+            console.error("Firebase Initialization Error:", e);
+            setError("Firebase 초기화 중 오류가 발생했습니다. 콘솔을 확인해주세요.");
+        }
+    }, []);
+    
+    // 2. 이미지 파일 처리
+    const handleFileChange = (e) => {
+        setError('');
+        setResult(null);
+        const file = e.target.files[0];
+        if (file && file.type.startsWith('image/')) {
+            setImageFile(file);
+            const reader = new FileReader();
+            reader.onloadend = () => {
+                const base64 = reader.result.split(',')[1];
+                setBase64Image(base64);
+            };
+            reader.readAsDataURL(file);
+        } else {
+            setImageFile(null);
+            setBase64Image('');
+            setError('이미지 파일(jpeg, png 등)을 선택해주세요.');
+        }
+    };
+
+    // 3. AI 가치 계산 API 호출
+    const calculateValue = async () => {
+        if (!base64Image) {
+            setError('먼저 이미지를 업로드해주세요.');
+            return;
+        }
+
+        setLoading(true);
+        setError('');
+        setResult(null);
+
+        const systemInstruction = 
+            `당신은 중고물품 가치 평가 및 교환 전문가입니다. 
+            사용자가 제공한 사진을 분석하여 물품의 종류, 예상 상태를 설명하고, 
+            한국 원화(₩) 기준의 예상 중고 거래 가격(범위로 제시)을 추정하십시오.
+            또한, 해당 예상 가격에 상응하는 가치를 지닌 교환 가능 물품 3가지를 구체적인 이유와 함께 추천해 주십시오. 
+            응답은 엄격하게 JSON 스키마를 따라야 합니다.`;
+        
+        const userPrompt = "이 중고 물품의 예상 가격을 알려주고, 교환할 수 있는 물품 3가지와 이유를 추천해 주세요.";
+
+        const payload = {
+            contents: [{
+                role: "user",
+                parts: [
+                    { text: userPrompt },
+                    {
+                        inlineData: {
+                            mimeType: imageFile.type,
+                            data: base64Image
+                        }
+                    }
+                ]
+            }],
+            generationConfig: {
+                responseMimeType: "application/json",
+                responseSchema: responseSchema
+            },
+            systemInstruction: {
+                parts: [{ text: systemInstruction }]
+            },
+        };
+
+        try {
+            const response = await fetchWithBackoff(API_URL, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(payload)
+            });
+
+            const apiResult = await response.json();
+            
+            const jsonText = apiResult?.candidates?.[0]?.content?.parts?.[0]?.text;
+
+            if (jsonText) {
+                const parsedResult = JSON.parse(jsonText);
+                setResult(parsedResult);
+            } else {
+                setError('AI 응답을 처리하는 데 실패했습니다. 다시 시도해 주세요.');
+                console.error("API Response Error:", apiResult);
+            }
+
+        } catch (e) {
+            console.error("API Call Error:", e);
+            setError(`가치 계산에 실패했습니다: ${e.message}.`);
+        } finally {
+            setLoading(false);
+        }
+    };
+
+    const isReady = isAuthReady;
+
+    return (
+        <div className="min-h-screen bg-gray-50 flex items-center justify-center p-4 sm:p-6 font-sans">
+            <script src="https://cdn.tailwindcss.com"></script>
+            <style dangerouslySetInnerHTML={{
+                __html: `
+                    @import url('https://fonts.googleapis.com/css2?family=Noto+Sans+KR:wght@300;400;700&display=swap');
+                    body { font-family: 'Noto Sans KR', sans-serif; }
+                `
+            }} />
+            <div className="w-full max-w-2xl bg-white shadow-xl rounded-xl p-6 md:p-10 border border-gray-200">
+                <h1 className="text-3xl font-bold text-gray-800 mb-2 flex items-center">
+                    <svg className="w-8 h-8 mr-3 text-indigo-600" fill="none" stroke="currentColor" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg">
+                        <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M12 8c-1.657 0-3 .895-3 2s1.343 2 3 2 3 .895 3 2-1.343 2-3 2m0-8c1.11 0 2.08.402 2.599 1M12 8V7m0 10v1m-5.657-4.243l-1.414 1.414M12 12h.01M17.657 7.757l1.414-1.414M6.343 6.343L4.929 4.929m12.728 12.728l-1.414-1.414M14.343 14.343l-1.414 1.414m-1.414-9.9l1.414-1.414M10.929 10.929L9.515 9.515M12 12V6m0 6H6m6 0h6"></path>
+                    </svg>
+                    AI 중고물품 가치 계산기
+                </h1>
+                <p className="text-gray-500 mb-8">
+                    물품의 사진을 업로드하고 예상 중고 가격 및 교환 가능한 물품 예시를 확인해 보세요.
+                    <span className="block text-sm mt-1">현재 사용자 ID: {userId || '인증 중...'}</span>
+                </p>
+
+                {/* 입력 섹션 */}
+                <div className="space-y-6">
+                    <div>
+                        <label className="block text-lg font-medium text-gray-700 mb-2">
+                            1. 물품 사진 업로드
+                        </label>
+                        <div className="mt-1 flex justify-center px-6 pt-5 pb-6 border-2 border-gray-300 border-dashed rounded-lg hover:border-indigo-400 transition duration-150">
+                            <div className="space-y-1 text-center w-full">
+                                {base64Image ? (
+                                    <div className="relative mx-auto max-w-xs h-40 mb-3 rounded-lg overflow-hidden border border-gray-300">
+                                        <img src={`data:${imageFile.type};base64,${base64Image}`} alt="Uploaded Item" className="w-full h-full object-contain p-1" />
+                                    </div>
+                                ) : (
+                                    <svg className="mx-auto h-12 w-12 text-gray-400" stroke="currentColor" fill="none" viewBox="0 0 48 48" aria-hidden="true">
+                                        <path d="M28 8H12a4 4 0 00-4 4v20m32-12v8m0 0v8a4 4 0 01-4 4H12a4 4 0 01-4-4v-4m32-4l-3.172-3.172a4 4 0 00-5.656 0L28 28V8" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />
+                                    </svg>
+                                )}
+                                <div className="flex text-sm text-gray-600 justify-center">
+                                    <label htmlFor="file-upload" className="relative cursor-pointer bg-white rounded-md font-medium text-indigo-600 hover:text-indigo-500 focus-within:outline-none focus-within:ring-2 focus-within:ring-offset-2 focus-within:ring-indigo-500 px-2 py-1 transition duration-150">
+                                        <span>파일을 선택하거나 드래그하세요</span>
+                                        <input id="file-upload" name="file-upload" type="file" className="sr-only" onChange={handleFileChange} accept="image/*" />
+                                    </label>
+                                </div>
+                                <p className="text-xs text-gray-500">
+                                    PNG, JPG, GIF 파일 (최대 4MB 권장)
+                                </p>
+                            </div>
+                        </div>
+                    </div>
+
+                    {/* 버튼 및 로딩 */}
+                    <button
+                        onClick={calculateValue}
+                        disabled={loading || !base64Image || !isReady}
+                        className={`w-full flex justify-center py-3 px-4 border border-transparent rounded-lg shadow-sm text-lg font-medium text-white transition duration-150 ease-in-out 
+                            ${loading || !base64Image || !isReady
+                                ? 'bg-indigo-300 cursor-not-allowed'
+                                : 'bg-indigo-600 hover:bg-indigo-700 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-indigo-500'
+                            }`}
+                    >
+                        {loading ? (
+                            <svg className="animate-spin -ml-1 mr-3 h-5 w-5 text-white" xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24">
+                                <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4"></circle>
+                                <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"></path>
+                            </svg>
+                        ) : '💰 가치 계산하기'}
+                    </button>
+                </div>
+
+                {/* 오류 메시지 */}
+                {error && (
+                    <div className="mt-6 p-4 text-sm text-red-700 bg-red-100 rounded-lg border border-red-300">
+                        오류: {error}
+                    </div>
+                )}
+
+                {/* 결과 표시 섹션 */}
+                {result && (
+                    <div className="mt-8 pt-8 border-t border-gray-200 space-y-8">
+                        {/* 1. 예상 가격 */}
+                        <div className="bg-green-50 p-6 rounded-xl shadow-md border-l-4 border-green-500">
+                            <h2 className="text-2xl font-bold text-green-700 mb-2 flex items-center">
+                                <span className="mr-2">✨</span> 예상 중고 거래 가격
+                            </h2>
+                            <p className="text-3xl font-extrabold text-green-600">
+                                {result.estimatedPriceKRW}
+                            </p>
+                        </div>
+                        
+                        {/* 2. 물품 분석 */}
+                        <div className="space-y-3">
+                            <h2 className="text-xl font-bold text-gray-700 border-b pb-1">🔍 물품 분석 및 상태</h2>
+                            <p className="text-gray-600 leading-relaxed whitespace-pre-wrap">
+                                {result.analysis}
+                            </p>
+                        </div>
+
+                        {/* 3. 교환 추천 물품 */}
+                        <div className="space-y-3">
+                            <h2 className="text-xl font-bold text-gray-700 border-b pb-1">🔄 교환 추천 물품 (바터 예시)</h2>
+                            <ul className="space-y-4">
+                                {result.barterSuggestions && result.barterSuggestions.map((item, index) => (
+                                    <li key={index} className="flex items-start">
+                                        <span className="flex-shrink-0 mr-3 text-indigo-500 font-semibold">{index + 1}.</span>
+                                        <div className="flex-1">
+                                            <p className="text-lg font-semibold text-indigo-600">{item.itemName}</p>
+                                            <p className="text-sm text-gray-500">({item.reason})</p>
+                                        </div>
+                                    </li>
+                                ))}
+                            </ul>
+                        </div>
+                    </div>
+                )}
+            </div>
+        </div>
+    );
+};
+
+export default App;
